@@ -8,6 +8,7 @@ SSD1306Wire display(0x3c, 5, 4);
 
 // =====================================================
 // LEITURA DA BATERIA (validada com multímetro)
+// Divisor resistivo 1:1 (fator 2.0 sobre 3.3V -> 6.6V)
 // =====================================================
 #define POT_PIN 34
 #define MULT (6.6 / 4095.0)
@@ -30,18 +31,27 @@ bool bufferRSSICheio = false;
 int sinalMedio = -100; // valor suavizado, usado no display (barras + texto)
 
 // =====================================================
-// BOTÃO PTT (PUSH-TO-TALK) - GPIO 21
+// BOTÃO PTT (PUSH-TO-TALK) VIA INTERRUPÇÃO (ISR) - GPIO 21
 // =====================================================
 #define BOTAO_PIN 21
-
-int leituraBotaoAtual = HIGH;
-int leituraBotaoAnterior = HIGH;
-unsigned long ultimoDebounce = 0;
 const unsigned long DEBOUNCE_DELAY = 50;
 
+volatile bool pttPressionado = false;
+volatile bool pttAlterado = false;
+volatile unsigned long ultimoDebounceISR = 0;
+
+// Rotina de Serviço de Interrupção (ISR) alocada na RAM (IRAM_ATTR)
+void IRAM_ATTR isrBotaoPTT() {
+  unsigned long tempoAtual = millis();
+  if (tempoAtual - ultimoDebounceISR > DEBOUNCE_DELAY) {
+    pttPressionado = (digitalRead(BOTAO_PIN) == LOW); // LOW = pressionado (INPUT_PULLUP)
+    pttAlterado = true;
+    ultimoDebounceISR = tempoAtual;
+  }
+}
+
 // =====================================================
-// STATUS DE CONEXÃO (AGORA 100% AUTOMÁTICO VIA ESP-NOW)
-// Não depende mais de botão físico (GPIO 33 removido)
+// STATUS DE CONEXÃO (100% AUTOMÁTICO VIA ESP-NOW)
 // =====================================================
 bool conectado = false;
 unsigned long ultimoPacoteRecebido = 0;
@@ -49,18 +59,17 @@ const unsigned long TIMEOUT_CONEXAO = 10000; // 10s sem receber pacote = descone
 
 float anguloSpinner = 0;
 unsigned long ultimaAtualizacaoSpinner = 0;
-const unsigned long INTERVALO_SPINNER = 60; // ms -> velocidade da rotação do "procurando"
+const unsigned long INTERVALO_SPINNER = 60;
 
-// Posição do círculo: Quadrante 1 (superior esquerdo) do display 128x64
 #define CENTRO_X_CONEXAO 18
 #define CENTRO_Y_CONEXAO 14
 #define RAIO_CONEXAO 12
 
 // =====================================================
-// VARIÁVEIS
+// VARIÁVEIS GERAIS
 // =====================================================
 float tensaoBateria = 0;
-int sinal = -100;   // RSSI bruto em dBm (último pacote recebido). -100 = "sem sinal ainda"
+int sinal = -100;
 bool microfone = false;
 
 unsigned long ultimaAtualizacao = 0;
@@ -68,37 +77,48 @@ const unsigned long INTERVALO_ATUALIZACAO = 5000;
 
 bool precisaRedesenhar = true;
 
-// Controle de Ping-Pong e Latência
+// Controle de Ping-Pong Bidirecional e RTT Real
 unsigned long tempoUltimoEnvio = 0;
 int contadorPacotes = 0;
+volatile bool pendenteEnviarPong = false;
+int idPongPendente = 0;
+unsigned long timestampPongPendente = 0;
 
 // =====================================================
-// VU-METER (SIMULADO - trocar por leitura real do I2S no Sprint 3)
+// VU-METER (SIMULADO - trocar por leitura real do I2S)
 // =====================================================
 int nivelVU = 0; // 0 a 100
 unsigned long ultimaAtualizacaoVU = 0;
-const unsigned long INTERVALO_VU = 80; // ms (~12 atualizações por segundo)
+const unsigned long INTERVALO_VU = 80;
 
 // =====================================================
-// ESP-NOW (Struct atualizada para TX/RX e Ping-Pong)
+// ESP-NOW (Struct com diferenciação PING / PONG / TELEMETRIA)
 // =====================================================
 uint8_t broadcastAddress[] = {0x7C, 0x9E, 0xBD, 0xF7, 0x17, 0xE0}; // MAC do colega
 
+enum TipoPacote : uint8_t {
+  TIPO_TELEMETRIA = 0,
+  TIPO_PING       = 1,
+  TIPO_PONG       = 2
+};
+
 typedef struct struct_message {
+  uint8_t tipo;                  // TIPO_TELEMETRIA, TIPO_PING ou TIPO_PONG
   float bateria;
   bool microfone;
-  bool estaFalando; // true = Falando (TX), false = Ouvindo (RX)
-  int idPacote;     // Controle de Ping-Pong
+  bool estaFalando;              // true = Falando (TX), false = Ouvindo (RX)
+  int idPacote;                  // ID sequencial do pacote
+  unsigned long timestampOrigem; // Timestamp para cálculo do RTT real (ida e volta)
 } struct_message;
 
 struct_message dadosEnviar;
 struct_message dadosRecebidos;
 
-// Estado atual de transmissão do outro dispositivo (para o display)
+// Estado atual de transmissão do outro dispositivo (para anti-colisão e display)
 bool outroEstaFalando = false;
 
 // =====================================================
-// ÍCONE DA BATERIA - 16x16 PIXELS
+// ÍCONES BITMAP 16x16 PIXELS (EM FLASH VIA PROGMEM)
 // =====================================================
 const uint8_t bateria_16x16[] PROGMEM = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -107,18 +127,12 @@ const uint8_t bateria_16x16[] PROGMEM = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
-// =====================================================
-// ÍCONE DO MICROFONE - PREENCHIDO (ON) - 16x16 PIXELS
-// =====================================================
 const uint8_t microfone_16x16[] PROGMEM = {
   0xE0, 0x01, 0xF0, 0x03, 0xF0, 0x03, 0xF0, 0x03, 0xF0, 0x03, 0xF0, 0x03,
   0xF0, 0x03, 0xE0, 0x01, 0xE0, 0x01, 0xC0, 0x00, 0xC0, 0x00, 0xE0, 0x01,
   0xF0, 0x03, 0xF0, 0x03, 0xF8, 0x07, 0x00, 0x00
 };
 
-// =====================================================
-// ÍCONE DO MICROFONE - CONTORNO/SILHUETA (OFF) - 16x16 PIXELS
-// =====================================================
 const uint8_t microfone_outline_16x16[] PROGMEM = {
   0xE0, 0x01, 0x10, 0x02, 0x10, 0x02, 0x10, 0x02, 0x10, 0x02, 0x10, 0x02,
   0x10, 0x02, 0x20, 0x01, 0x20, 0x01, 0xC0, 0x00, 0xC0, 0x00, 0x20, 0x01,
@@ -126,7 +140,7 @@ const uint8_t microfone_outline_16x16[] PROGMEM = {
 };
 
 // =====================================================
-// FUNÇÃO: Lê ADC com média móvel e retorna a TENSÃO (V)
+// FUNÇÃO: Lê ADC com média móvel circular O(1)
 // =====================================================
 float lerTensaoBateria() {
   int leituraADC = analogRead(POT_PIN);
@@ -144,7 +158,7 @@ float lerTensaoBateria() {
 }
 
 // =====================================================
-// FUNÇÃO: Atualiza a média móvel do RSSI (20 amostras)
+// FUNÇÃO: Atualiza a média móvel circular do RSSI (20 amostras)
 // =====================================================
 void atualizarMediaRSSI(int novoValor) {
   somaRSSI -= leiturasRSSI[indiceRSSI];
@@ -158,105 +172,138 @@ void atualizarMediaRSSI(int novoValor) {
 }
 
 // =====================================================
-// ESP-NOW: envia telemetria e estado PTT
+// ESP-NOW: Envia telemetria, PING ou resposta PONG
 // =====================================================
-void enviarTelemetria() {
-  contadorPacotes++;
-  dadosEnviar.bateria = tensaoBateria;
-  dadosEnviar.microfone = microfone;
-  dadosEnviar.estaFalando = microfone;
-  dadosEnviar.idPacote = contadorPacotes;
+void enviarPacote(TipoPacote tipo, int idCustom = -1, unsigned long tsCustom = 0) {
+  if (tipo != TIPO_PONG) {
+    contadorPacotes++;
+  }
+
+  dadosEnviar.tipo            = tipo;
+  dadosEnviar.bateria         = tensaoBateria;
+  dadosEnviar.microfone       = microfone;
+  dadosEnviar.estaFalando     = microfone;
+  dadosEnviar.idPacote        = (idCustom >= 0) ? idCustom : contadorPacotes;
+  dadosEnviar.timestampOrigem = (tsCustom > 0) ? tsCustom : millis();
 
   tempoUltimoEnvio = millis();
   esp_now_send(broadcastAddress, (uint8_t *) &dadosEnviar, sizeof(dadosEnviar));
 }
 
+void enviarTelemetria() {
+  enviarPacote(TIPO_TELEMETRIA);
+}
+
+void enviarPing() {
+  enviarPacote(TIPO_PING);
+  Serial.printf("[PING-PONG] PING #%d enviado...\n", dadosEnviar.idPacote);
+}
+
 // =====================================================
-// ESP-NOW: callback de ENVIO (Validação de Ping-Pong)
+// ESP-NOW: Callback de ENVIO (Confirmação MAC ACK)
 // =====================================================
 void OnDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status) {
   if (status == ESP_NOW_SEND_SUCCESS) {
-    unsigned long latencia = millis() - tempoUltimoEnvio;
-    Serial.printf("[PING-PONG] Pacote #%d entregue com sucesso! Latencia: %lu ms\n", contadorPacotes, latencia);
+    unsigned long latenciaMAC = millis() - tempoUltimoEnvio;
+    Serial.printf("[MAC-ACK] Pacote #%d confirmado pela camada MAC (%lu ms)\n", dadosEnviar.idPacote, latenciaMAC);
   } else {
-    Serial.println("[PING-PONG] Falha na entrega do pacote!");
+    Serial.println("[MAC-ACK] Falha na entrega do pacote!");
   }
 }
 
 // =====================================================
-// ESP-NOW: callback de RECEBIMENTO
-// Agora também é responsável por marcar "conectado = true"
+// ESP-NOW: Callback de RECEBIMENTO (Telemetria + PING/PONG)
 // =====================================================
 void OnDataRecv(const esp_now_recv_info_t *recvInfo, const uint8_t *incomingData, int len) {
+  if (len != sizeof(dadosRecebidos)) return;
   memcpy(&dadosRecebidos, incomingData, sizeof(dadosRecebidos));
 
   sinal = recvInfo->rx_ctrl->rssi;
   atualizarMediaRSSI(sinal);
 
-  // Atualiza o estado de quem está falando do outro lado
+  // Atualiza estado remoto (usado para bloqueio anti-colisão e display)
   outroEstaFalando = dadosRecebidos.estaFalando;
 
-  // ---- CONEXÃO AUTOMÁTICA ----
-  // Se chegou pacote do colega, consideramos conectado
+  // Conexão automática
   ultimoPacoteRecebido = millis();
   if (!conectado) {
     conectado = true;
     Serial.println("Status: CONECTADO (pacote recebido do colega)");
   }
-  // -----------------------------
 
-  Serial.printf("[ESPNOW] De: %02X:%02X:%02X:%02X:%02X:%02X | RSSI médio: %d dBm | Bat: %.2fV | Outro Falando: %s\n",
+  // Tratamento do Ping-Pong Bidirecional Real (RTT de aplicação)
+  if (dadosRecebidos.tipo == TIPO_PING) {
+    // Agenda resposta PONG no loop principal com o mesmo ID e timestamp original
+    idPongPendente = dadosRecebidos.idPacote;
+    timestampPongPendente = dadosRecebidos.timestampOrigem;
+    pendenteEnviarPong = true;
+  } else if (dadosRecebidos.tipo == TIPO_PONG) {
+    unsigned long rttReal = millis() - dadosRecebidos.timestampOrigem;
+    Serial.printf("[PING-PONG] PONG #%d recebido! RTT real (ida e volta): %lu ms\n",
+                  dadosRecebidos.idPacote, rttReal);
+  }
+
+  Serial.printf("[ESPNOW] De: %02X:%02X:%02X:%02X:%02X:%02X | Tipo: %d | RSSI médio: %d dBm | Bat: %.2fV | Outro Falando: %s\n",
     recvInfo->src_addr[0], recvInfo->src_addr[1], recvInfo->src_addr[2],
     recvInfo->src_addr[3], recvInfo->src_addr[4], recvInfo->src_addr[5],
-    sinalMedio, dadosRecebidos.bateria, outroEstaFalando ? "SIM (FALANDO)" : "NÃO (OUVINDO)");
+    dadosRecebidos.tipo, sinalMedio, dadosRecebidos.bateria,
+    outroEstaFalando ? "SIM (FALANDO)" : "NÃO (OUVINDO)");
 
   precisaRedesenhar = true;
 }
 
 // =====================================================
-// FUNÇÃO: Verifica o botão com debounce (estilo PTT)
+// FUNÇÃO: Processa flag da ISR do PTT com bloqueio ANTI-COLISÃO TX/RX
 // =====================================================
-void verificarBotao() {
-  int leitura = digitalRead(BOTAO_PIN);
+void gerenciarBotaoPTT() {
+  if (!pttAlterado) return;
 
-  if (leitura != leituraBotaoAnterior) {
-    ultimoDebounce = millis();
-  }
+  // Leitura segura (atômica) das variáveis voláteis modificadas pela ISR
+  noInterrupts();
+  bool estadoAtualPTT = pttPressionado;
+  pttAlterado = false;
+  interrupts();
 
-  if ((millis() - ultimoDebounce) > DEBOUNCE_DELAY) {
-    if (leitura != leituraBotaoAtual) {
-      leituraBotaoAtual = leitura;
-
-      bool novoEstado = (leituraBotaoAtual == LOW);
-
-      if (novoEstado != microfone) {
-        microfone = novoEstado;
+  if (estadoAtualPTT) {
+    // Regra Half-Duplex (Anti-Colisão): só transmite se o canal estiver livre
+    if (!outroEstaFalando) {
+      if (!microfone) {
+        microfone = true;
         precisaRedesenhar = true;
-        Serial.println(microfone ? "Estado: FALANDO (TX)" : "Estado: OUVINDO (RX)");
-
-        // Dispara o pacote imediatamente ao alterar o PTT para sincronizar os estados
+        Serial.println("Estado: FALANDO (TX)");
         enviarTelemetria();
       }
+    } else {
+      // Canal ocupado pelo outro dispositivo -> bloqueia transmissão local
+      microfone = false;
+      precisaRedesenhar = true;
+      Serial.println("[ANTI-COLISAO] Canal ocupado pelo parceiro! TX bloqueada.");
+    }
+  } else {
+    // Botão solto -> encerra transmissão e libera o canal
+    if (microfone) {
+      microfone = false;
+      precisaRedesenhar = true;
+      Serial.println("Estado: OUVINDO / STANDBY (RX)");
+      enviarTelemetria();
     }
   }
-
-  leituraBotaoAnterior = leitura;
 }
 
 // =====================================================
-// FUNÇÃO: Verifica se a conexão com o colega caiu (timeout)
-// Substitui o antigo botão da GPIO 33
+// FUNÇÃO: Timeout de conexão
 // =====================================================
 void verificarTimeoutConexao() {
   if (conectado && (millis() - ultimoPacoteRecebido > TIMEOUT_CONEXAO)) {
     conectado = false;
+    outroEstaFalando = false; // Libera trava anti-colisão se o colega desconectar
     precisaRedesenhar = true;
     Serial.println("Status: CONEXAO PERDIDA (timeout)");
   }
 }
 
 // =====================================================
-// FUNÇÃO: Anima o "spinner" de busca
+// FUNÇÃO: Spinner animado de busca
 // =====================================================
 void atualizarSpinner() {
   if (conectado) return;
@@ -290,7 +337,7 @@ void atualizarVUMeterSimulado() {
 }
 
 // =====================================================
-// ESP-NOW: configuração inicial
+// ESP-NOW: Configuração inicial
 // =====================================================
 void configurarEspNow() {
   WiFi.mode(WIFI_STA);
@@ -310,12 +357,12 @@ void configurarEspNow() {
   peerInfo.encrypt = false;
 
   if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-    Serial.println("Falha ao adicionar peer broadcast");
+    Serial.println("Falha ao adicionar peer");
   }
 }
 
 // =====================================================
-// FUNÇÃO: Desenha barras de sinal (1 a 4)
+// FUNÇÕES GRÁFICAS (DISPLAY OLED SSD1306)
 // =====================================================
 void desenharBarrasSinal(int x, int y) {
   int nivelBarras = 0;
@@ -343,9 +390,6 @@ void desenharBarrasSinal(int x, int y) {
   }
 }
 
-// =====================================================
-// FUNÇÃO: Desenha o ícone do microfone
-// =====================================================
 void desenharIconeMicrofone(int x, int y) {
   if (microfone) {
     display.drawXbm(x, y, 16, 16, microfone_16x16);
@@ -354,9 +398,6 @@ void desenharIconeMicrofone(int x, int y) {
   }
 }
 
-// =====================================================
-// FUNÇÃO: Desenha a barra do VU-Meter
-// =====================================================
 void desenharVUMeterSimulado(int x, int y, int largura, int altura) {
   display.drawRect(x, y, largura, altura);
 
@@ -366,9 +407,6 @@ void desenharVUMeterSimulado(int x, int y, int largura, int altura) {
   }
 }
 
-// =====================================================
-// FUNÇÃO: Desenha o indicador de status (Quadrante 1)
-// =====================================================
 void desenharStatusConexao() {
   display.drawCircle(CENTRO_X_CONEXAO, CENTRO_Y_CONEXAO, RAIO_CONEXAO);
 
@@ -385,9 +423,6 @@ void desenharStatusConexao() {
   }
 }
 
-// =====================================================
-// FUNÇÃO: Redesenha a tela inteira com Status TX/RX
-// =====================================================
 void atualizarDisplay() {
   display.clear();
   display.setFont(ArialMT_Plain_10);
@@ -402,10 +437,6 @@ void atualizarDisplay() {
 
   desenharIconeMicrofone(112, 40);
 
-  // ---- LÓGICA DE STATUS: FALANDO / OUVINDO / OFF ----
-  // FALANDO  -> eu apertei o botão (PTT local ativo)
-  // OUVINDO  -> o COLEGA apertou o botão dele (recebi estaFalando = true)
-  // OFF      -> nenhum dos dois está apertando
   if (microfone) {
     display.drawString(70, 43, "FALANDO");
   } else if (outroEstaFalando) {
@@ -413,7 +444,6 @@ void atualizarDisplay() {
   } else {
     display.drawString(82, 43, "OFF");
   }
-  // -----------------------------------------------------
 
   desenharVUMeterSimulado(2, 57, 104, 7);
 
@@ -429,7 +459,8 @@ String getDefaultMacAddress() {
 
   if (esp_efuse_mac_get_default(mac_base) == ESP_OK) {
     char buffer[18];
-    sprintf(buffer, "%02X:%02X:%02X:%02X:%02X:%02X", mac_base[0], mac_base[1], mac_base[2], mac_base[3], mac_base[4], mac_base[5]);
+    sprintf(buffer, "%02X:%02X:%02X:%02X:%02X:%02X",
+            mac_base[0], mac_base[1], mac_base[2], mac_base[3], mac_base[4], mac_base[5]);
     mac = buffer;
   }
 
@@ -452,7 +483,9 @@ void setup() {
 
   pinMode(POT_PIN, INPUT);
   pinMode(BOTAO_PIN, INPUT_PULLUP);
-  // GPIO 33 removida - conexão agora é automática via ESP-NOW
+
+  // Configura interrupção de hardware na GPIO 21 para o botão PTT
+  attachInterrupt(digitalPinToInterrupt(BOTAO_PIN), isrBotaoPTT, CHANGE);
 
   randomSeed(analogRead(POT_PIN));
 
@@ -492,21 +525,27 @@ void loop() {
     printMAC();
   }
 
-  verificarBotao();
-  verificarTimeoutConexao(); // substitui verificarConexao()
+  // Responde PONG imediatamente caso tenha recebido um PING
+  if (pendenteEnviarPong) {
+    pendenteEnviarPong = false;
+    enviarPacote(TIPO_PONG, idPongPendente, timestampPongPendente);
+  }
+
+  gerenciarBotaoPTT();
+  verificarTimeoutConexao();
   atualizarSpinner();
   atualizarVUMeterSimulado();
 
-  // Envio periódico de telemetria (a cada 5 segundos)
+  // Envio periódico de PING + telemetria (a cada 5 segundos)
   if (millis() - ultimaAtualizacao >= INTERVALO_ATUALIZACAO) {
     ultimaAtualizacao = millis();
     tensaoBateria = lerTensaoBateria();
     precisaRedesenhar = true;
 
-    enviarTelemetria();
+    enviarPing();
 
     Serial.printf("ON: %lu ms | ADC bruto: %d bits | BAT: %4.2f V | RSSI bruto: %d dBm | RSSI médio: %d dBm\n",
-                   millis(), analogRead(POT_PIN), tensaoBateria, sinal, sinalMedio);
+                  millis(), analogRead(POT_PIN), tensaoBateria, sinal, sinalMedio);
   }
 
   if (precisaRedesenhar) {
